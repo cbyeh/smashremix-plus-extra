@@ -25,6 +25,7 @@ from smashremix_extra.extra_import.processor import ExtraImportProcessor, EXTRA_
 from smashremix_extra.item.processor import ItemProcessor, EXTRA_ITEMS_ASM
 from smashremix_extra.audio.processor import AudioProcessor, ASM_HEADROOM
 from smashremix_extra.gfx.processor import GFXProcessor
+from smashremix_extra.audio.fgm_dedup import dedup_fgm_samples
 from smashremix_extra.injector import ROMInjector, MODIFIED_FILES
 from smashremix_extra.injector.file_appender import pad_to_alignment
 from smashremix_extra.content_filter import filter_folders, load_content_config
@@ -1163,6 +1164,7 @@ class CharacterAppender:
             inserter=lineinfile.AfterLast(
                 r"^\s*(add_sound|add_fgm|add_sound_advanced)\(.*")
         )
+        dedup_fgm_samples("src/FGM.asm")
 
         # FGM.asm - keep the ADPCM codebooks 8-byte aligned in RAM. write_sounds()
         # moves vanilla predictor blocks + appends the new ones into the RAM
