@@ -1,5 +1,7 @@
 import lineinfile
 import os
+import platform
+import subprocess
 import sys
 import shutil
 import yaml
@@ -13,13 +15,16 @@ from smashremix_extra.constants import SMASHREMIX_PATH as smashremix_path, VARIA
 from smashremix_extra.asm_util import add_to_scope, add_to_scope_on_empty, add_to_label, add_to_label_on_empty
 from smashremix_extra.rom_util import run_windows_command, extract_files
 from smashremix_extra.smashremix.kirbyshared import kirby_shared
+from smashremix_extra.character.kirby_hat import kirby_hats
 from smashremix_extra.logger import logger
 from smashremix_extra import file_manager
 from smashremix_extra.character.processor import CharacterProcessor
 from smashremix_extra.character.bio_overflow import apply_bio_overflow_patches, write_bio_overflow_asm
 from smashremix_extra.stage.processor import StageProcessor
 from smashremix_extra.extra_import.processor import ExtraImportProcessor, EXTRA_IMPORTS_ASM
+from smashremix_extra.item.processor import ItemProcessor, EXTRA_ITEMS_ASM
 from smashremix_extra.audio.processor import AudioProcessor, ASM_HEADROOM
+from smashremix_extra.gfx.processor import GFXProcessor
 from smashremix_extra.injector import ROMInjector, MODIFIED_FILES
 from smashremix_extra.injector.file_appender import pad_to_alignment
 from smashremix_extra.content_filter import filter_folders, load_content_config
@@ -232,9 +237,15 @@ class CharacterAppender:
             original_xdelta = os.path.join(smashremix_path, "original.xdelta")
             original_z64 = os.path.join(
                 smashremix_path, "roms", "original.z64")
-            result = run_windows_command(
-                f'{xdelta_exe} -d -f -s {ssb_rom} {original_xdelta} {original_z64}'
-            )
+            native_xdelta = shutil.which("xdelta3") if platform.system() != "Windows" else None
+            if native_xdelta:
+                result = subprocess.run(
+                    [native_xdelta, "-d", "-f", "-s", ssb_rom, original_xdelta, original_z64],
+                    capture_output=True, text=True)
+            else:
+                result = run_windows_command(
+                    f'{xdelta_exe} -d -f -s {ssb_rom} {original_xdelta} {original_z64}'
+                )
             if result.returncode != 0:
                 print(result.stderr)
             print("OK")
@@ -337,6 +348,11 @@ class CharacterAppender:
         self.stage_proc = StageProcessor()
         self.import_proc = ExtraImportProcessor()
 
+        # Remix's own standard items (extra items are numbered after them)
+        with open(os.path.join(smashremix_path, "src/Item.asm"), encoding="utf-8") as f:
+            m = re.search(r"constant NUM_STANDARD_ITEMS\((\d+)\)", f.read())
+        self.item_proc = ItemProcessor(remix_standard_items=int(m.group(1)))
+
         # Delete the build folder if it exists and create a new one
         if os.path.exists("build"):
             shutil.rmtree("build")
@@ -349,7 +365,10 @@ class CharacterAppender:
         STAGE_<FOLDER> naming StageProcessor generates for them)."""
         stage_ids = set()
 
-        stages_asm_path = "src/Stages.asm"
+        # Read Remix's pristine source, not ./src: that's the previous
+        # build's patched copy (only refreshed later in this run), which
+        # still lists whatever extra stages that build included.
+        stages_asm_path = os.path.join(smashremix_path, "src/Stages.asm")
         if os.path.exists(stages_asm_path):
             with open(stages_asm_path, encoding="utf-8") as f:
                 content = f.read()
@@ -381,6 +400,11 @@ class CharacterAppender:
 
     def prepare_files(self):
         """Process all character and stage folders, registering files with FileManager."""
+        # Extra GFX ids, needed to compile character movesets (config.yaml gfx: placeholders)
+        self.gfx_proc = GFXProcessor(self.char_folders, self.stage_folders)
+        self.char_proc.gfx_ids = self.gfx_proc.ids
+        self.char_proc.gfx_proc = self.gfx_proc
+
         for character_folder in self.char_folders:
             self._process_character(character_folder)
 
@@ -390,9 +414,14 @@ class CharacterAppender:
         for stage_folder in self.stage_folders:
             self._process_stage(stage_folder)
 
-        # Extra imports' files and sounds (extra_imports/<Name>/config.yaml).
+        # Extra items (extra_items/<Name>/): files, sounds, name images.
         # Their sound ids continue after the stage sounds.
-        self.import_proc.LAST_SFX_ID = self.stage_proc.LAST_SFX_ID
+        self.item_proc.LAST_SFX_ID = self.stage_proc.LAST_SFX_ID
+        self.item_proc.process_all()
+
+        # Extra imports' files and sounds (extra_imports/<Name>/config.yaml).
+        # Their sound ids continue after the extra items' sounds.
+        self.import_proc.LAST_SFX_ID = self.item_proc.LAST_SFX_ID
         self.import_proc.process_all()
 
     def _process_character(self, character_folder):
@@ -434,6 +463,8 @@ class CharacterAppender:
                 reqlist_path=import_file.reqlist_path,
                 compression_level=import_file.compression_level,
             )
+
+        # Kirby's character file: pointers to the extra characters' hat files
 
         injector.save(on_progress=print)
 
@@ -514,6 +545,8 @@ class CharacterAppender:
         self._patch_character_asm()
         self._patch_stage_asm()
         self._patch_toggle_asm()
+        # Extra GFX (extra_gfx/, extra_characters/<Char>/gfx/) -> src/GFX.asm
+        self.gfx_proc.patch_gfx_asm()
         self._patch_bonus_sram_packing()
         self._patch_sram_revision()
 
@@ -669,12 +702,14 @@ class CharacterAppender:
         with open("main.asm", 'w', encoding='utf-8') as f:
             f.write(main_content)
 
-        # Insert new character asm files before Kirby
+        # Insert new character asm files after Kirby / J Kirby: their Kirby actions (copy
+        # abilities) then come after Remix's (Kirby.asm tells his new actions from vanilla
+        # ones by id)
         lineinfile.add_line_to_file(
             filepath="main.asm",
             line="// Extra characters\n"+"\n".join(
                 [f'include "build/extra_characters/{name}/main.asm"' for name in self.char_folders]),
-            inserter=lineinfile.BeforeFirst(r"\/\/ KIRBY")
+            inserter=lineinfile.AfterFirst(r'include "src/JKirby/JKirby.asm"')
         )
 
         # Update internal name
@@ -856,117 +891,133 @@ class CharacterAppender:
             inserter=lineinfile.AfterLast(r".*ADD NEW CHARACTERS HERE")
         )
 
-        # # Sonic's alt_malloc_table entry sums his main model (0x16320) and Classic Sonic's model
-        # # (0x170F0); the 0x22260 term doesn't correspond to any known file and is dropped here.
-        # lineinfile.add_line_to_file(
-        #     filepath="src/CharacterSelect.asm",
-        #     line=f'\tdw  0x16320 + 0x200 + 0x170F0 + 0x200 // 0x3B - SONIC',
-        #     regexp=r'.*0x16320 \+ 0x22260 \+ 0x170E8 \+ 0x200.*'
-        # )
+        # Do NOT shrink Sonic's alt_malloc_table entry: loading him also loads Classic Sonic's main
+        # file and its dependencies, 0x4D650 bytes in total.
 
-        # Increase dynamic css heap size
+        # On the character select screens each character gets exactly its alt_malloc_table size (+
+        # 0x1000), so an entry that is too small overwrites the next character. Metal Mario's request
+        # list also loads Mario's file 0xCA, which the entry doesn't account for.
+        with open("src/CharacterSelect.asm", 'r', encoding='utf-8') as f:
+            css = f.read()
+        css, count = re.subn(r"(?m)^(\s*dw\s.*?)(\s*// 0x0D - METAL)$", r"\g<1> + 0x19A0\g<2>", css)
+        if count != 1:
+            raise RuntimeError("CharacterSelect.asm: alt_malloc_table entry 0x0D - METAL not found")
+        with open("src/CharacterSelect.asm", 'w', encoding='utf-8') as f:
+            f.write(css)
+
+        # Increase dynamic css heap size (on the CSS, only characters bigger than this are placed
+        # from the top of the shared area)
         lineinfile.add_line_to_file(
             filepath="src/CharacterSelect.asm",
             line=f'\t\tconstant HEAP_SIZE(0x0001D000)',
             regexp=r'.*constant HEAP_SIZE\(.*\)'
         )
 
+        # increase_heap_ moves the main heap through: vanilla RAM -> expansion RAM -> leftover
+        # vanilla RAM. When the leftover RAM overflowed, it restarted expansion RAM from
+        # custom_heap_address, where files loaded earlier live, so new files were loaded on top of
+        # them. Save where expansion RAM left off and resume from there.
+        # If neither region fits, the game now hangs instead of corrupting memory.
         lineinfile.add_line_to_file(
             filepath="src/CharacterSelect.asm",
-            line=f'\t\tconstant ACTIVE_HEAP_COUNT(5)',
-            inserter=lineinfile.AfterLast(r'.*constant HEAP_SIZE\(.*\)')
+            line="\t"+"\n\t".join([
+                'dw 0x00000000 // initialized to 0, will be set to expansion expansion RAM end address',
+                'dw 0x00000000 // expansion RAM free address to resume from, set when we leave expansion RAM'
+            ]),
+            regexp=r'\s*dw 0x00000000 // initialized to 0, will be set to expansion expansion RAM end address'
         )
-
-        # Change ram threshold
-        lineinfile.add_line_to_file(
-            filepath="src/CharacterSelect.asm",
-            line=f'\t\tlui t7, 0x8050 // t7 = ram threshold',
-            regexp=r'\s*lui\s*t7, 0x8078'
-        )
-
-        lineinfile.add_line_to_file(
-            filepath="src/CharacterSelect.asm",
-            line=f'\t\tlui t7, 0x8050 // t7 = ram threshold',
-            regexp=r'\s*lui\s*t7, 0x8078'
-        )
-
-        for _ in range(2):
-            lineinfile.add_line_to_file(
-                filepath="src/CharacterSelect.asm",
-                line=(f'\t\tlli s2, dynamic_css.ACTIVE_HEAP_COUNT '
-                      '// s2 = loop index'),
-                regexp=r'\s*lli\s+s2, 0x0008\s+// s2 = loop index'
-            )
-
-        for _ in range(2):
-            lineinfile.add_line_to_file(
-                filepath="src/CharacterSelect.asm",
-                line=(f'\t\tlli t2, dynamic_css.ACTIVE_HEAP_COUNT - 1 '
-                      '// t2 = times to loop - 1'),
-                regexp=r'\s*lli\s+t2, 0x0007\s+// t2 = times to loop - 1'
-            )
-
-        # clear_first_obsolete_heap_slot_'s eviction search has no bound of its own - it walks past
-        # heap_slot_0 looking for a slot not currently claimed by a player, trusting that with 8
-        # slots and at most 4 players one is always spare. With only ACTIVE_HEAP_COUNT slots actually
-        # initialized above, if it didn't find a candidate in range it would fall through into
-        # heap_slot_4+, whose backing heap_struct was never given a real floor/ceiling (they're
-        # left zeroed), so malloc would then hand out memory from a null heap - this is what was
-        # causing the malloc errors/instability with 4 players on the CSS at once.
         lineinfile.add_line_to_file(
             filepath="src/CharacterSelect.asm",
             line="\t\t"+"\n\t\t".join([
-                'slti    at, v0, dynamic_css.ACTIVE_HEAP_COUNT // at = 1 if v0 is still a real slot',
-                'beqz    at, _out_of_slots // if v0 ran past the real slots, stop and fall back instead of reading garbage']),
-            inserter=lineinfile.AfterFirst(
-                r'addiu\s+v0,\s*v0,\s*0x0001\s+// v0 = next heap slot')
-        )
-
-        # If no obsolete slot is found, fall back to a second pass that only enforces the hard
-        # safety rule (never evict a slot that's char_id-matched to one of the 4 currently active
-        # players, t1-t4) and drops the softer "was used last frame" anti-flicker rule. With
-        # ACTIVE_HEAP_COUNT(5) real slots holding at most 4 distinct active character ids, at least
-        # one slot can never match t1-t4, so this pass is guaranteed to find a genuinely safe slot
-        # instead of corrupting a live one. _forced_zero is an unreachable safety net in case that
-        # guarantee is ever violated.
-        lineinfile.add_line_to_file(
-            filepath="src/CharacterSelect.asm",
-            line="\t\t"+"\n\t\t".join([
-                '_out_of_slots:',
-                'li      t0, dynamic_css.heap_slot_0',
-                'addiu   v0, r0, -0x0001',
-                '_loop_2:',
-                'addiu   v0, v0, 0x0001   // v0 = next heap slot',
-                'slti    at, v0, dynamic_css.ACTIVE_HEAP_COUNT // at = 1 if v0 is still a real slot',
-                'beqz    at, _forced_zero // unreachable in practice; force-reuse slot 0 rather than read past the array',
-                'lw      at, 0x0004(t0)   // at = slot\'s char_id',
-                'beql    at, t1, _loop_2  // if slot\'s char_id still in use, skip',
-                'addiu   t0, t0, 0x0010   // t0 = next heap slot address',
-                'beql    at, t2, _loop_2',
-                'addiu   t0, t0, 0x0010',
-                'beql    at, t3, _loop_2',
-                'addiu   t0, t0, 0x0010',
-                'beql    at, t4, _loop_2',
-                'addiu   t0, t0, 0x0010',
-                'b       _clear',
+                'li      at, expansion_expansion_ram // at = expansion expansion RAM info',
+                'lw      at, 0x0008(at)              // at = expansion RAM resume address, 0 if first time',
+                'bnez    at, _resume_expansion       // if we were in expansion RAM before, continue from there',
                 'nop',
-                '_forced_zero:',
-                'lli     v0, 0x0000 // v0 = 0'
+                'OS.read_word(custom_heap_address, at) // at = free memory start',
+                '_resume_expansion:'
             ]),
-            inserter=lineinfile.BeforeFirst(r'\s*_clear:')
+            regexp=r'\s*OS\.read_word\(custom_heap_address, at\) // at = free memory start'
         )
-
-        # Character Data uses its own heap recycler
         lineinfile.add_line_to_file(
             filepath="src/CharacterSelect.asm",
-            line="\t\t"+"\n\t\t".join([
-                'OS.read_byte(Global.current_screen, t7)',
-                'lli     t8, Global.screen.DATA_CHARACTERS',
-                'beq     t7, t8, _normal_load',
-                'nop'
-            ]),
-            inserter=lineinfile.BeforeLast(r".*// Custom heap Logic:")
+            line='\t\tsw      v1, 0x0008(t9)              // save expansion RAM free address to resume from later',
+            inserter=lineinfile.AfterFirst(
+                r'\s*li\s+t9, expansion_expansion_ram // t9 = expansion expansion RAM info')
         )
+        lineinfile.add_line_to_file(
+            filepath="src/CharacterSelect.asm",
+            line='\t\tsw      r0, 0x0008(at)              // clear expansion RAM resume address',
+            inserter=lineinfile.AfterFirst(r'\s*sw\s+r0, 0x0000\(at\)\s+// clear start address')
+        )
+
+        # Character select screen memory. Loading characters up front or for good left too little for
+        # everything else, so characters load when hovered.
+
+        # No second loading pass (it loaded characters for good until the heap reached
+        # 0x80780000). Jumping to the loader's exit keeps the registers as before.
+        lineinfile.add_line_to_file(
+            filepath="src/CharacterSelect.asm",
+            line='\t\tjal     load_additional_characters_._end // no second loading pass',
+            regexp=r'\s*jal\s+load_additional_characters_\._loop'
+        )
+
+        # Characters too big to have been loaded dynamically before are no longer loaded up front
+        lineinfile.add_line_to_file(
+            filepath="src/CharacterSelect.asm",
+            line='\t\tb       _next                       // large characters load when first hovered',
+            regexp=r'\s*b\s+_load\s+// otherwise, load this large character'
+        )
+
+        with open("src/CharacterSelect.asm", 'r', encoding='utf-8') as f:
+            css = f.read()
+
+        def replace_once(pattern, new, what):
+            nonlocal css
+            css, count = re.subn(pattern, lambda m: new, css, flags=re.DOTALL)
+            if count != 1:
+                raise RuntimeError(f"CharacterSelect.asm: {what} not found")
+
+        # On the character select screens every character goes in the shared area (see
+        # extra_imports/CSSCharacterMemory.asm); other screens load normally, the area doesn't exist there.
+        # Replaces the "is the heap above 0x80780000" check.
+        replace_once(
+            r"lui\s+t7, 0x8078[^\n]*\n\s*li\s+t8, 0x800465E8[^\n]*\n\s*lw[^\n]*\n\s*sltu\s+t8, t7, t8[^\n]*(?=\n\s*beqz\s+t8, _normal_load)",
+            "\n        ".join([
+                "// only t7 and t8 are free here: the game keeps at and others live across this hook",
+                "OS.read_byte(Global.current_screen, t8)",
+                "addiu   t8, t8, -Global.screen.VS_CSS // VS, 1P, Training, BTT, BTP CSS are consecutive",
+                "sltiu   t8, t8, 0x0005              // t8 = 1 on a character select screen"]),
+            "heap threshold check")
+
+        # a slot sized for the character, instead of one of the fixed size slots
+        replace_once(
+            r"jal\s+get_free_heap_slot_\s+// v0 = unassigned heap slot.*?(?=_use_alt_heap:\n)",
+            "\n".join([
+                "jal     CSSCharacterMemory.alloc_slot_ // v0 = slot for this character, or 0",
+                "        nop",
+                "        bnezl   v0, _use_alt_heap           // if we got a slot, use it",
+                "        lw      t0, 0x0000(v0)              // t0 = custom heap struct",
+                "        lw      v0, 0x0008(sp)              // else load normally",
+                "        lw      ra, 0x0004(sp)",
+                "        b       _normal_load",
+                "        addiu   sp, sp, 0x0020",
+                "",
+                "        "]),
+            "slot selection")
+
+        # reserve the area instead of carving fixed size slots by moving the heap's free pointer
+        # (which had no bounds check)
+        replace_once(
+            r"li\s+a0, dynamic_css\.heap_struct_0\s+lli\s+s2.*?addiu\s+a0, a0, 0x0010\s+// heap_struct\+\+\n",
+            "\n".join([
+                "jal     CSSCharacterMemory.reserve_",
+                "        nop",
+                ""]),
+            "slot setup")
+
+
+        with open("src/CharacterSelect.asm", 'w', encoding='utf-8') as f:
+            f.write(css)
 
         idStrings = []
         offsetStrings = []
@@ -1107,9 +1158,28 @@ class CharacterAppender:
             filepath="src/FGM.asm",
             line="\t"+"\n\t".join(
                 self.char_proc.sound_add_list + self.stage_proc.sound_add_list +
-                self.import_proc.sound_add_list),
+                self.item_proc.sound_add_list + self.import_proc.sound_add_list),
             inserter=lineinfile.AfterLast(
                 r"^\s*(add_sound|add_fgm|add_sound_advanced)\(.*")
+        )
+
+        # FGM.asm - keep the ADPCM codebooks 8-byte aligned in RAM. write_sounds()
+        # moves vanilla predictor blocks + appends the new ones into the RAM
+        # segment wherever the code before it ends; the RSP loads a book with
+        # aLoadADPCM (DMA, low 3 address bits ignored on real HW / ares), so a
+        # book at addr%8 == 4 is read 4 bytes early -> wrong coefficients ->
+        # every such SFX crackles in ares (HLE mupen reads the exact address).
+        # Moved blocks keep their offset-within-CTL alignment; new blocks are
+        # 0xA8 each with the book at +0, so start them 16-aligned.
+        lineinfile.add_line_to_file(
+            filepath="src/FGM.asm",
+            line="\t\tfill ((PREDICTORS - CTL_TABLE) - (pc() - CTL_TABLE_PC)) & 0xF, 0x00 // Extra: book alignment",
+            inserter=lineinfile.BeforeFirst(r"^\s*predictors_moved:")
+        )
+        lineinfile.add_line_to_file(
+            filepath="src/FGM.asm",
+            line="\t\tfill (0 - pc()) & 0xF, 0x00 // Extra: book alignment",
+            inserter=lineinfile.BeforeFirst(r"^\s*predictors_extended:")
         )
 
         # resultsscreen.asm
@@ -1320,6 +1390,9 @@ class CharacterAppender:
 
         # Inject patches related to Kirby clones
         kirby_shared.Inject()
+
+        # Kirby copy-ability hats / Kirby actions of extra characters
+        kirby_hats.patch_src()
 
         # Training.asm
         nameStrings = []
@@ -1588,6 +1661,70 @@ class CharacterAppender:
         with open("src/Toggles.asm", 'w', encoding='utf-8') as f:
             f.write(toggles)
 
+    def _patch_extra_items(self):
+        """Registers extra_items/ as standard items right after Remix's own:
+        item code, add_item, item counts, default ON bits, spawn rates."""
+        items = self.item_proc.items
+        if not items:
+            return
+        remix_n = self.item_proc.remix_standard_items
+
+        with open("src/Item.asm", encoding="utf-8") as f:
+            item_asm = f.read()
+
+        item_asm, n = re.subn(r"constant NUM_STANDARD_ITEMS\((\d+)\)",
+                              f"constant NUM_STANDARD_ITEMS({remix_n + len(items)})", item_asm, count=1)
+        assert n == 1, "Item.asm: NUM_STANDARD_ITEMS not found"
+
+        # Item switch ON by default. Custom item j (0 = 0x2D) is bit 0x14 + j of the
+        # vanilla mask while that fits in 32 bits (Item.MAX_NUM_STANDARD_ITEMS),
+        # then bit j - MAX_NUM_STANDARD_ITEMS of the extended mask.
+        max_std = int(re.search(r"constant MAX_NUM_STANDARD_ITEMS\((\d+)\)", item_asm).group(1))
+        m = re.search(r"constant EXTENDED_ENABLED_BITMASK_DEFAULT\((0x[0-9A-Fa-f]+|\d+)\)", item_asm)
+        default = int(m.group(1), 0)
+        for j in range(remix_n, remix_n + len(items)):
+            if j >= max_std:
+                default |= 1 << (j - max_std)
+            else:
+                raise ValueError("extra item would land in the vanilla item bitmask (not supported)")
+        item_asm = item_asm[:m.start(1)] + f"0x{default:08X}" + item_asm[m.end(1):]
+
+        # Extra items can add weapons (Projectile.add_projectile), but Stages.asm
+        # includes Item.asm before main.asm gets to Projectile.asm: include it first
+        # (top level; it has an include guard)
+        m = re.search(r"^scope Item \{", item_asm, re.M)
+        if not m:
+            raise RuntimeError("Item.asm: scope Item not found")
+        item_asm = (item_asm[:m.start()] + 'include "Projectile.asm"         // (extra items: add_projectile)\n'
+                    + item_asm[m.start():])
+
+        # Item code (inside scope Item), before the add_item list
+        marker = re.search(r"^\s*print \"=+ ITEMS =+", item_asm, re.M)
+        includes = "    // Extra items (extra_items/)\n" + "\n".join(self.item_proc.item_includes()) + "\n\n"
+        item_asm = item_asm[:marker.start()] + "\n" + includes + item_asm[marker.start():]
+
+        # add_item right after the last Remix standard item (ids stay contiguous)
+        m = re.search(r"^\s*add_item\(Stopwatch\).*$", item_asm, re.M)
+        if not m:
+            raise RuntimeError("Item.asm: add_item(Stopwatch) (last standard item) not found")
+        adds = "".join(f"\n    add_item({it['name']})          // extra item" for it in items)
+        item_asm = item_asm[:m.end()] + adds + item_asm[m.end():]
+
+        with open("src/Item.asm", "w", encoding="utf-8") as f:
+            f.write(item_asm)
+
+        # Stages.asm: spawn rate on every stage (the per-stage macro writes the
+        # standard items' rates in order)
+        with open("src/Stages.asm", encoding="utf-8") as f:
+            stages = f.read()
+        m = re.search(r"^(\s*)db\s+default_item_rate\s*// stopwatch.*$", stages, re.M)
+        if not m:
+            raise RuntimeError("Stages.asm: stopwatch rate line not found")
+        rates = "".join(f"\n{m.group(1)}db     {it['rate']}        // {it['name']} (extra item)" for it in items)
+        stages = stages[:m.end()] + rates + stages[m.end():]
+        with open("src/Stages.asm", "w", encoding="utf-8") as f:
+            f.write(stages)
+
     def _patch_stage_asm(self):
         # Item.asm
         num_items = 0
@@ -1602,9 +1739,11 @@ class CharacterAppender:
 
         lineinfile.add_line_to_file(
             filepath="src/Item.asm",
-            line=f'\tconstant NUM_ITEMS({num_items}+{self.char_proc.items_added}+{len(self.stage_proc.item_add_list)})',
+            line=f'\tconstant NUM_ITEMS({num_items}+{self.char_proc.items_added}+{len(self.stage_proc.item_add_list)}+{len(self.item_proc.items)})',
             regexp=r'.*constant NUM_ITEMS\(.*\)'
         )
+
+        self._patch_extra_items()
 
         # Stage-registered custom items: splice the add_item(...) calls in after
         # the last one in src/Item.asm (inside scope Item, where the macro and
@@ -1637,11 +1776,12 @@ class CharacterAppender:
 
             stages_per_page = num_rows * num_columns
 
-        # -1 for the Random stage on the last slot of each page
-        pages_needed = len(self.stage_folders) // (stages_per_page - 1) + 1
+        # Variants ("Stage/remix", ...) don't get their own SSS slot.
+        menu_stages = [s for s in self.stage_folders if "/" not in s]
 
-        if len(self.stage_folders) % (stages_per_page - 1) == 0:
-            pages_needed -= 1
+        # -1 for the Random stage on the last slot of each page
+        stages_per_extra_page = stages_per_page - 1
+        pages_needed = -(-len(menu_stages) // stages_per_extra_page)
 
         num_pages += pages_needed
 
@@ -1752,6 +1892,22 @@ class CharacterAppender:
                 f"{900+len(add_stage_strings)})"
             )
 
+        # Stage ids are stored as bytes all over the engine, and 0xFF is the
+        # "no variant" marker, so 0xFE is the last usable id. Anything above
+        # would be truncated by `db` and alias a vanilla stage.
+        if max_stage_id > 0xFE:
+            first_extra_id = 0xDE - self.RANDOM_STAGE_INDEX
+            max_extra = 0xFE - first_extra_id + 1
+            if first_extra_id <= 0xDE:
+                max_extra -= 1  # 0xDE is reserved for Random
+            raise Exception(
+                f"Too many extra stages: {len(self.stage_proc.stage_configs)} "
+                f"stages + variants need ids up to 0x{max_stage_id:X}, but stage "
+                f"ids are 1 byte (max 0xFE). At most {max_extra} extra stages "
+                f"(variants included) fit, so remove "
+                f"{len(self.stage_proc.stage_configs) - max_extra} of them "
+                f"(prefix a folder with '_' to skip it).")
+
         lineinfile.add_line_to_file(
             filepath="src/Stages.asm",
             line="\t\t"+"\n\t\t".join(stage_ids),
@@ -1776,24 +1932,14 @@ class CharacterAppender:
         # Assign stages to the menu slots
         # Any extra slots will be filled with the Random stage
         stage_slots = []
-        for i, stg in enumerate(self.stage_folders):
-            if "/" in stg:
-                continue
-
-            if i % (stages_per_page - 1) == 0:
-                stage_slots.append(
-                    f"// Extra page {i // (stages_per_page - 1) + 1}")
-
-            if i % (stages_per_page - 1) == 0 and i != 0:
-                stage_slots.append("db id.RANDOM")
-
-            stage_slots.append(f"db id.STAGE_{stg.upper()}")
-
-        stages_on_last_page = (
-            len([s for s in self.stage_folders if "/" not in s]) % (stages_per_page - 1))
-
-        if stages_on_last_page != 0:
-            for _ in range((stages_per_page) - stages_on_last_page):
+        for page in range(pages_needed):
+            chunk = menu_stages[page * stages_per_extra_page:
+                                (page + 1) * stages_per_extra_page]
+            stage_slots.append(f"// Extra page {page + 1}")
+            for stg in chunk:
+                stage_slots.append(f"db id.STAGE_{stg.upper()}")
+            # Pad the rest of the page (always at least the last slot) with Random
+            for _ in range(stages_per_page - len(chunk)):
                 stage_slots.append("db id.RANDOM")
 
         lineinfile.add_line_to_file(
@@ -2029,7 +2175,7 @@ class CharacterAppender:
         # Insert extra imports in main asm before characters start (before "// METAL MARIO").
         # An import with a data folder (extra_imports/<Name>/config.yaml) gets its
         # generated FILES/FGM scope included right before it.
-        extra_import_includes = [f'include "{EXTRA_IMPORTS_ASM}"']
+        extra_import_includes = [f'include "{EXTRA_IMPORTS_ASM}"', f'include "{EXTRA_ITEMS_ASM}"']
         for ei, ei_folder in ExtraImportProcessor.list_imports().items():
             if ei in self.import_proc.generated:
                 extra_import_includes.append(
@@ -2052,7 +2198,8 @@ class CharacterAppender:
                 raise RuntimeError(f"Render.asm: battle setup label {label} not found")
             render = render.replace(
                 anchor,
-                anchor + "        jal     ExtraImports.load_files_ // load extra imports' files\n        nop\n", 1)
+                anchor + "        jal     ExtraImports.load_files_ // load extra imports' files\n        nop\n"
+                "        jal     ExtraItems.load_files_ // load extra items' files\n        nop\n", 1)
         with open("src/Render.asm", 'w', encoding='utf-8') as f:
             f.write(render)
 

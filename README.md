@@ -15,7 +15,7 @@ For Android, best emulator would be [Mupen64Plus-AE NIGHTLY BUILD](https://githu
 ## Prerequisites For Building Your Own Build
 - Windows: [Python 3.12+](https://www.python.org/downloads/latest/pymanager), pipenv
   - pipenv gets installed automatically by build.bat - to install manually, run `python -m pip install pipenv` in a terminal
-- Linux: Python 3.12+, pipenv, wine
+- Linux: Python 3.12+, pipenv, xdelta3 (wine is only needed on non-x86-64 hosts without a native `bass`)
 
 ## Setting Up Your Own Build
 - Clone the repository using `git clone --recursive` (note the recursive here for it to clone the original smashremix repo as a submodule)
@@ -30,13 +30,19 @@ For Android, best emulator would be [Mupen64Plus-AE NIGHTLY BUILD](https://githu
 - **Windows: `build.bat`**
   - Manual build: `python -m pipenv run character_appender.py && patch_extra.bat`
 - **Linux:**
-  - `pipenv run python3 character_appender.py && wine patch_extra.bat`
+  - `pipenv run bash build.sh` (native `bass` from `tools/linux-x86_64/`, CRC via `scripts/n64crc.py`)
 
 The build consists of two parts:
 - Running `character_appender.py` which does all the magic and generates a `smashremix/roms/original_extra.z64`. This is an extension of the `/roms/original.z64` file with extra content. It also prepares the `src/` and `build/` directories
 - Running `patch_extra.bat` which builds the final ROM just like Remix.
 
+### Faster rebuilds
+The appender caches its expensive, deterministic steps (VPK0 compression, VADPCM sound encoding and stage preview renders) in a per-user cache, keyed by the input content. Rebuilds that only touch part of the content reuse those results and are much faster. Run with `SMASHREMIX_NO_CACHE=1` to disable it, or set `SMASHREMIX_CACHE_DIR` to move the cache (default: `~/.cache/smashremix-extra` on Linux, `%LOCALAPPDATA%\smashremix-extra` on Windows). On a cold cache, VPK0 compression runs in parallel; set `SMASHREMIX_JOBS` to limit the worker count.
+
 ## Modding Resources
+- **Balance reference spreadsheet** (`scripts/balance_sheet.py`): reads a built ROM and writes `balance.xlsx`, with the attributes, normals and throws of your extra characters listed under the 12 original fighters. Values outside the original game's range are coloured, and Smash Remix's fighters are included for comparison. Build first, then run `python3 scripts/balance_sheet.py` (it uses the latest build's ROM and logs).
+  - `--chars NAME ...` lists only those characters, `--no-remix` hides Remix's fighters, `--out` renames the file, and `--rom`, `--log`, `--sym` point to another build (see `--help`).
+  - Behaviour a character does in custom ASM isn't included.
 - [Modding Wiki](https://joaorb64.github.io/smash64-modding-wiki/)
 - [Moveset Editor](https://github.com/joaorb64/ssb64-moveset-file-editor)
 - [Scripts](https://github.com/joaorb64/smashremix-plus-extra/tree/main/scripts) for extracting characters/stages from ROM, fixing normals from Blender, projectile creation, etc. are included with +EXTRA's source.

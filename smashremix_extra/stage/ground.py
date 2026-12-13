@@ -17,7 +17,7 @@ All edits are in-place scalar writes - nothing moves, no pointer is touched.
 
 `MPGroundData` sits at `offsets.header[1]` inside header.bin. Field offsets below
 are relative to it; the layout is verified against ssb-decomp `mptypes.h` and a
-real ShadowMoses header.bin.
+real extra stage's header.bin.
 
     +0x44  layer_mask (u8)
     +0x4C  fog_color (u8 r,g,b)     +0x4F  fog_alpha (u8, unused padding)
@@ -69,6 +69,7 @@ _FIELDS = (
     ("camera_tilt",        0x68, "angle_deg"),   # camera baseline pitch, degrees
     ("camera_bounds",      0x6C, "bounds"),
     ("blast_zones",        0x74, "bounds"),
+    ("bgm_id",             0x7C, "u32"),     # default (main) music, BGM.stage id
     ("alt_warning",        0x88, "s16"),
     ("camera_bounds_team", 0x8A, "bounds"),
     ("blast_zones_team",   0x92, "bounds"),
