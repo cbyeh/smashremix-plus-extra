@@ -685,15 +685,21 @@ class CharacterAppender:
         # MIDI bank runs past that address the pad overwrites a byte of
         # MIDI/sample/FGM data, so only pad when the bank ends before it. Also
         # fail the assemble if the final ROM reaches the size limit.
-        main_content, n = re.subn(
-            r'origin\s+0x3E7FFFF\s*\n\s*db\s+0x00',
+        pad_guard = (
+            # Below 0x3E80000 the file is padded to Remix's stock 62.5 MiB, so
+            # report where the data really ends: that is the content headroom.
+            f'print "+EXTRA: ROM data ends at ", MIDI.MIDI_BANK_END, " of {ROM_SIZE_LIMIT} bytes\\n"\n'
             "if MIDI.MIDI_BANK_END < 0x3E80000 {\n"
             "    origin 0x3E7FFFF\n"
             "    db 0x00\n"
             "}\n"
             f"if MIDI.MIDI_BANK_END >= 0x{ROM_SIZE_LIMIT:X} {{\n"
             '    error "ROM reaches 64 MiB: remove content via extra_content.yaml"\n'
-            "}",
+            "}"
+        )
+        main_content, n = re.subn(
+            r'origin\s+0x3E7FFFF\s*\n\s*db\s+0x00',
+            lambda _: pad_guard,  # a function, so the print's "\n" stays literal
             main_content,
         )
         if n != 1:
