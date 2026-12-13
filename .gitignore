@@ -67,4 +67,5 @@ __pycache__
 *.rar
 # Autoplay test harness (generated)
 scripts/autoplay/autoplay_script.asm
+scripts/autoplay/autoplay_chars.asm
 /main_autoplay.asm

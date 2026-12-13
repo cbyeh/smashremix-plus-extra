@@ -3,6 +3,8 @@
 // drives the real menus and matches by itself, with no host keyboard involved.
 
 scope Autoplay {
+    include "autoplay_chars.asm"            // generated: AUTOPLAY_P1_CHAR / AUTOPLAY_P2_CHAR (0xFF = no force)
+
     // Vanilla controller update: jal osContGetReadData(a0 = raw OSContPad[4] @ 0x80045188).
     // a0 is set in the delay slot (0x80003E24), so it is ready when read_ starts.
     OS.patch_start(0x4A20, 0x80003E20)
@@ -17,6 +19,27 @@ scope Autoplay {
         li      t0, Toggles.entry_fps       // force the FPS counter on (1 = standard clock)
         lli     t1, 1                       // so screenshots show lag
         sw      t1, 0x0004(t0)
+        // --chars: on the stage select screen, overwrite the VS player slots
+        // character ids, so tests pick fighters without walking the CSS grid.
+        li      t0, Global.current_screen
+        lbu     t0, 0x0000(t0)
+        lli     t1, Global.screen.STAGE_SELECT
+        bne     t0, t1, _no_force
+        lli     t1, 0x00FF                  // 0xFF = leave the slot alone
+        li      t0, Global.vs.p1
+        li      t2, force_p1_char
+        lbu     t2, 0x0000(t2)
+        beq     t2, t1, _p2_force
+        nop
+        sb      t2, 0x0003(t0)              // vs player struct + 0x03 = character id
+        _p2_force:
+        li      t0, Global.vs.p2
+        li      t2, force_p2_char
+        lbu     t2, 0x0000(t2)
+        beq     t2, t1, _no_force
+        nop
+        sb      t2, 0x0003(t0)
+        _no_force:
         li      t0, state_p1
         li      t1, 0x80045188              // t1 = raw pad, port 1
         jal     apply_
@@ -71,6 +94,8 @@ scope Autoplay {
         sb      r0, 0x0004(t1)
     }
 
+    force_p1_char:; db AUTOPLAY_P1_CHAR
+    force_p2_char:; db AUTOPLAY_P2_CHAR
     OS.align(4)
     state_p1:; dw script_p1, 0
     state_p2:; dw script_p2, 0
