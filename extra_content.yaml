@@ -4,19 +4,26 @@
 # Folders starting with "_" are always skipped.
 
 # NOTE ON SIZE BUDGET
-# Two hard limits, both checked at build time:
-#   - ROM under 64 MiB (7 characters: 63.28 MiB, ~740 KB spare)
-#   - save data under 32 KB SRAM (7 characters: 30,912 bytes; each extra
-#     character costs ~281 bytes)
+# Three hard limits, all checked at build time (see the "+EXTRA:" lines at the
+# end of output.log):
+#   - ROM data under 64 MiB. The file is padded to Remix's stock 62.5 MiB, so
+#     read "ROM data ends at", not the file size. These 6 characters: data ends
+#     at 64,628,464 bytes, 2,480,400 (2.37 MiB) under the limit.
+#   - save data under 32 KB SRAM: 30,656 bytes; each character adds 256.
+#   - ASM region: 1,865,972 of 2,097,152 bytes (ASM_HEADROOM in
+#     smashremix_extra/audio/processor.py); each character adds ~10-40 KB.
 #
-# Characters are the only large lever. The MIDI region (~14.8 MB) is Remix's
-# own music and is not configurable from this file.
+# Characters are the only large lever. The MIDI region (~15.3 MB) is Remix's
+# own music and sound effects and is not configurable from this file.
 #
-# Do NOT size a character by `du` on its folder: assets are vpk0-compressed and
-# some files never ship, so real ROM cost is roughly 0.78x the folder size.
-# Measured: Ken was 1.050 MB on disk but 0.821 MB in the ROM. At that ratio the
-# characters below cost roughly:
-#   Kazuya 0.56  MetaKnight 0.75  Ryu 0.76  Cloud 0.88  YZelda 0.93  Terry 1.06
+# Measured cost of adding ONE more character to the list below (2026-12-13,
+# full builds; byte-identical animations are stored once, so a character that
+# shares animations with one already built costs less than its folder):
+#   Rebecca 0.22 MB   DKUlt 0.41   MRGAW 0.54   MRGAWPLUS 0.56   MRGAWTHREED 0.60
+#   Knuckles 1.02     CBKnuckles 1.02   MKnuckles 1.14   CBMKnuckles 1.14
+#   Snake 1.21
+# Costs of several characters roughly add up; measure with a build.
+# YZelda, Birdo and Spiderman were removed upstream at their creators' request.
 # All 17 music packs together are only ~0.3 MB, so cutting music buys little.
 
 characters:
@@ -24,7 +31,6 @@ characters:
   - Kazuya
   - MetaKnight
   - Ryu
-  - YZelda
   - Ken
   - Terry
   # Terry owns FGC.asm (the `scope FGC` shared-mechanics file). Nothing outside
